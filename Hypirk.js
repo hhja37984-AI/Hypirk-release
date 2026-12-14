@@ -1,7 +1,7 @@
 //@name Hypirk
 //@display-name Hypirk
 //@api 3.0
-//@version 0.2.0
+//@version 0.2.1
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/Hypirk-release/main/Hypirk.js
 // ============================================================================
 // Hypirk — RP memory-management plugin
@@ -33,7 +33,7 @@
     const REGEX_LIBRARY_STORAGE_KEY = "hypirkproto_regex_library_v1";
     const REGEX_DEFAULTS_VERSION_KEY = "hypirkproto_regex_defaults_version";
     const REGEX_DEFAULTS_VERSION = 1;
-    const DISTRIBUTION_VERSION_LABEL = "Hypirk 0.2.0";
+    const DISTRIBUTION_VERSION_LABEL = "Hypirk 0.2.1";
     const HYPIRK_ICON_SVG = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><path d="M8 21V3M15 21V3C17.2091 3 19 4.79086 19 7V9C19 11.2091 17.2091 13 15 13M11 3V8C11 9.65685 9.65685 11 8 11C6.34315 11 5 9.65685 5 8V3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     const DEFAULT_NODE_TRANSLATION_PROMPT = `Translate the supplied Hypirk memory content into the requested target language.
 Preserve all meaning, ambiguity, names, formatting, paragraph order, dialogue speaker names, and quoted dialogue.
@@ -584,8 +584,9 @@ Return JSON only in this exact shape:
     let currentCharId = "";
     let currentChatId = "";
     let detectedChatUiMetadata = null;
-    let inheritanceContext = null;
-    let inheritanceOffer = null;
+    const INHERITANCE_OWNER_VARIABLE = "hypirk_owner_v1";
+    let inheritanceRoomIds = [];
+    let freshChatState = false;
     let inheritanceApplying = false;
     function getDetectedChatUiMetadataForCurrentContext() {
         const metadata = detectedChatUiMetadata;
@@ -1200,7 +1201,7 @@ Return JSON only in this exact shape:
             }
         }, PROCESS_CHAT_MAP_ABSOLUTE_MAX_MS);
     }
-    async function readChatMessagesRaw() {
+    async function readChatMessagesRaw(expectedChatId) {
         if (currentCharIndex < 0 || currentChatIndex < 0) {
             currentRawMessages = [];
             lastRawSourceMessageCount = 0;
@@ -1210,6 +1211,8 @@ Return JSON only in this exact shape:
         }
         try {
             const chat = await risuai.getChatFromIndex(currentCharIndex, currentChatIndex);
+            if (expectedChatId && chat?.id !== expectedChatId)
+                throw new Error("현재 채팅이 변경되었습니다.");
             if (!chat || !Array.isArray(chat.message)) {
                 currentRawMessages = [];
                 lastRawSourceMessageCount = 0;
@@ -1239,6 +1242,8 @@ Return JSON only in this exact shape:
             return messages;
         }
         catch (e) {
+            if (expectedChatId)
+                throw e;
             currentRawMessages = [];
             lastRawSourceMessageCount = 0;
             lastRawMessagesMissingChatId = 0;
@@ -1251,9 +1256,11 @@ Return JSON only in this exact shape:
         return [...used].map(slot => state.messages[String(slot)])
             .filter((record) => !!record && record.chatId !== FIRST_MESSAGE_CHAT_ID);
     }
-    async function registerMessages(messages) {
+    async function registerMessages(messages, canRegister = null) {
         const slots = [];
         const anchors = await createMessageAnchors(messages);
+        if (canRegister && !canRegister())
+            return [];
         for (const [position, message] of messages.entries()) {
             const existing = Object.entries(state.messages).find(([, record]) => record.chatId === message.chatId);
             let slot = existing ? Number(existing[0]) : message.index;
@@ -2041,6 +2048,7 @@ Return JSON only in this exact shape:
     function appendMemoryEntry(memory, linkedMessages = []) {
         const entry = { memory, linkedMessages: [...new Set(linkedMessages)] };
         state.entries.push(entry);
+        invalidateUiSessionRenderData();
         return entry;
     }
     /** UI lookup only: no persisted entry/group ID. */
@@ -2075,6 +2083,7 @@ Return JSON only in this exact shape:
         if (index === -1)
             return false;
         state.entries.splice(index, 1);
+        invalidateUiSessionRenderData();
         markEmbeddingCacheDirty();
         markDerivedCacheDirty();
         state.lastChosenNodeIds = state.lastChosenNodeIds.filter((id) => id !== nodeId);
@@ -2408,9 +2417,7 @@ Return JSON only in this exact shape:
             alternateGreetingSelected: firstMessageResult.alternateGreetingSelected,
             risuMemoryToggleEnabled: Boolean(char?.supaMemory),
         };
-        inheritanceContext = { charId, chatId, chat, names: new Map(
-            (Array.isArray(char?.chats) ? char.chats : []).map((room) => [String(room?.id ?? ""), String(room?.name ?? "")]),
-        ) };
+        inheritanceRoomIds = Array.isArray(char?.chats) ? char.chats.map(room => room?.id) : [];
         const result = { charIndex: ci, chatIndex: chi, charId, chatId };
         return result;
     }
@@ -2455,10 +2462,13 @@ Return JSON only in this exact shape:
     // Switching waits for leases; nested jobs may share the still-active context.
     const activeChatOperations = new Set();
     let chatContextSwitch = null;
+    function getChatOperationOwner() {
+        return { state, charId: currentCharId, chatId: currentChatId };
+    }
     async function withChatOperation(action) {
         while (chatContextSwitch)
             await chatContextSwitch;
-        const owner = { state, charId: currentCharId, chatId: currentChatId };
+        const owner = getChatOperationOwner();
         let release;
         const settled = new Promise(resolve => { release = resolve; });
         activeChatOperations.add(settled);
@@ -2493,9 +2503,8 @@ Return JSON only in this exact shape:
         }
         // Drain edits in the old chat before changing the global state/context.
         await flushInlineCardChanges();
-        // Save current state before switching
-        const previousStateSaved = Boolean(currentCharId && currentChatId);
-        if (previousStateSaved) {
+        // A failed load leaves a placeholder. Keep the original storage record intact.
+        if (!stateLoadFailed && !freshChatState && currentCharId && currentChatId) {
             await saveStateForChat(currentCharId, currentChatId);
         }
         // Load state for new chat
@@ -2926,191 +2935,214 @@ Return JSON only in this exact shape:
         }
         return "";
     }
-    function inheritanceEligible(chat, value) {
-        return Array.isArray(value?.entries) && value.entries.length === 0 &&
-            (Array.isArray(chat?.message) ? chat.message : []).some((message) => {
-                const chatId = typeof message?.chatId === "string" ? message.chatId : "";
-                const content = String(message?.data ?? "");
-                return chatId && chatId !== FIRST_MESSAGE_CHAT_ID && content.trim() &&
-                    !/^\s*\{\{specialcomment::/.test(content);
-            });
+    function inheritanceMessageIndices(messages) {
+        return new Map(messages.flatMap((message, index) => {
+            const id = String(message?.chatId ?? "");
+            return id && !/^\s*\{\{specialcomment::/.test(String(message?.data ?? "")) ? [[id, index]] : [];
+        }));
     }
-    function inheritanceEntries(source, chat, branch) {
+    function inheritanceEntries(source, chat, branch, parentChat = null, mappedRecords = null) {
         if (!Array.isArray(source?.entries) || !source.messages || typeof source.messages !== "object")
             return [];
         const messages = Array.isArray(chat?.message) ? chat.message : [];
-        const currentIds = new Set(messages.map((message) => String(message?.chatId ?? "")).filter(Boolean));
-        const fits = (entry) => Array.isArray(entry.linkedMessages) && entry.linkedMessages.every((slot) => {
-            const record = source.messages[String(slot)];
-            return Boolean(record && (record.chatId === FIRST_MESSAGE_CHAT_ID || currentIds.has(record.chatId)));
-        });
-        let entries;
+        const markerIndex = branch ? messages.findLastIndex((message) =>
+            /^\s*\{\{specialcomment::branchedfrom::/.test(String(message?.data ?? ""))) : -1;
+        const inheritedMessages = markerIndex < 0 ? messages : messages.slice(0, markerIndex);
+        const targetIndices = inheritanceMessageIndices(inheritedMessages);
+        const parentMessages = Array.isArray(parentChat?.message) ? parentChat.message : [];
+        const parentIndices = inheritanceMessageIndices(parentMessages);
+
+        const targetIndexFor = (record) => {
+            if (targetIndices.has(record.chatId))
+                return targetIndices.get(record.chatId);
+            const parentIndex = parentIndices.get(record.chatId);
+            const targetMessage = inheritedMessages[parentIndex];
+            const parentMessage = parentMessages[parentIndex];
+            const targetId = String(targetMessage?.chatId ?? "");
+            if (targetIndices.get(targetId) === parentIndex && parentMessage && targetMessage &&
+                targetMessage.role === parentMessage.role && targetMessage.data === parentMessage.data &&
+                !parentIndices.has(targetId))
+                return parentIndex;
+            return undefined;
+        };
+
+        const records = new Map();
+        let hasRealMessageEvidence = false;
+        for (const [slot, record] of Object.entries(source.messages)) {
+            if (record.chatId === FIRST_MESSAGE_CHAT_ID) {
+                records.set(slot, { ...record, index: -1 });
+                continue;
+            }
+            const targetIndex = targetIndexFor(record);
+            if (targetIndex !== undefined) {
+                records.set(slot, { ...record, chatId: String(inheritedMessages[targetIndex].chatId), index: targetIndex });
+                hasRealMessageEvidence = true;
+            }
+        }
+        if (!hasRealMessageEvidence && (branch || !parentChat))
+            return [];
+
+        let entries = source.entries;
         if (branch) {
-            entries = [];
-            let prefixOpen = true;
-            for (const entry of source.entries) {
-                if (entry.linkedMessages.length === 0) {
-                    entries.push(entry);
-                    continue;
-                }
-                if (prefixOpen && fits(entry))
-                    entries.push(entry);
-                else
-                    prefixOpen = false;
+            const candidates = source.entries.map((entry) => {
+                if (!entry.memory)
+                    return null;
+                const links = entry.linkedMessages.map((slot) => String(slot));
+                const realLinks = links.filter((slot) => source.messages[slot]?.chatId !== FIRST_MESSAGE_CHAT_ID);
+                if (realLinks.some((slot) => parentIndices.has(source.messages[slot]?.chatId) && !records.has(slot)))
+                    return null;
+                if (realLinks.every((slot) => !records.has(slot)))
+                    return { entry, orphan: true };
+                // Without the parent chat, an unresolved link beyond the last
+                // matched source may extend past the branch point.
+                if (!parentChat && !records.has(realLinks.at(-1)))
+                    return null;
+                return { entry, orphan: false };
+            });
+            const lastIncluded = candidates.findLastIndex((candidate) => candidate && !candidate.orphan);
+            entries = candidates.slice(0, lastIncluded + 1).filter(Boolean).map(({ entry }) => entry);
+        }
+
+        if (mappedRecords) {
+            for (const slot of new Set(entries.flatMap((entry) => entry.linkedMessages.map(String)))) {
+                const record = records.get(slot) ?? source.messages[slot];
+                if (record)
+                    mappedRecords.set(slot, { ...record, anchor: record.anchor ? { ...record.anchor } : null });
             }
         }
-        else {
-            if (!source.entries.every(fits))
-                return [];
-            entries = source.entries;
-        }
-        const hasRealMessageEvidence = entries.some((entry) => entry.linkedMessages.some((slot) => {
-            const id = source.messages[String(slot)]?.chatId;
-            return id && id !== FIRST_MESSAGE_CHAT_ID && currentIds.has(id);
-        }));
-        return hasRealMessageEvidence ? entries : [];
+        return entries;
     }
-    async function applyInheritedMemory(candidate, charId, chatId) {
-        if (inheritanceApplying)
-            return false;
+    function isInheritanceRoomId(id) {
+        return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+    }
+    function readInheritanceOwner(chat) {
+        return chat.scriptstate?.[`$${INHERITANCE_OWNER_VARIABLE}`] ?? "";
+    }
+    async function readActiveInheritanceRoom(chatId) {
+        const charIndex = await risuai.getCurrentCharacterIndex();
+        const chatIndex = await risuai.getCurrentChatIndex();
+        if (charIndex !== currentCharIndex || chatIndex !== currentChatIndex)
+            return null;
+        const chat = await risuai.getChatFromIndex(charIndex, chatIndex);
+        if (chat?.id !== chatId ||
+            await risuai.getCurrentCharacterIndex() !== charIndex ||
+            await risuai.getCurrentChatIndex() !== chatIndex)
+            return null;
+        return { charIndex, chat };
+    }
+    async function syncInheritanceOwner(charId, chatId, fresh) {
+        if (inheritanceApplying || !charId || !isInheritanceRoomId(chatId))
+            return;
         inheritanceApplying = true;
-        const owner = state;
+        let owner = state;
+        const isCurrent = () => state === owner && !stateLoadFailed && !isSummarizing &&
+            currentCharId === charId && currentChatId === chatId &&
+            owner.ownerCharId === charId && owner.ownerChatId === chatId;
         try {
-            if (stateLoadFailed || state !== owner || currentCharId !== charId || currentChatId !== chatId ||
-                owner.entries.length || isSummarizing || !inheritanceContext ||
-                inheritanceContext.charId !== charId || inheritanceContext.chatId !== chatId)
-                return false;
-            const chat = await risuai.getChatFromIndex(currentCharIndex, currentChatIndex);
-            if (state !== owner || currentCharId !== charId || currentChatId !== chatId ||
-                chat?.id !== chatId || !inheritanceEligible(chat, owner))
-                return false;
-            const branchId = inheritanceBranchId(chat);
-            if (branchId && branchId !== candidate.id)
-                return false;
-            const source = candidate.value;
-            const entries = inheritanceEntries(source, chat, Boolean(branchId));
-            if (!entries.length)
-                return false;
-            const copied = JSON.parse(JSON.stringify(source));
-            copied.entries = JSON.parse(JSON.stringify(entries));
-            copied.messages = {};
-            const currentIndexById = new Map((chat.message ?? []).map((message, index) => [String(message?.chatId ?? ""), index]));
-            for (const slot of new Set(copied.entries.flatMap((entry) => entry.linkedMessages))) {
-                const record = source.messages[String(slot)];
-                copied.messages[String(slot)] = {
-                    ...record,
-                    index: record.chatId === FIRST_MESSAGE_CHAT_ID ? -1 : currentIndexById.get(record.chatId),
-                    anchor: record.anchor ? { ...record.anchor } : null,
-                };
-            }
-            copied.ownerCharId = charId;
-            copied.ownerChatId = chatId;
-            copied.lastNodeScores = {};
-            copied.lastChosenNodeIds = [];
-            copied.lastRecentNodeIds = [];
-            copied.autoSummaryPending = false;
-            delete copied.autoSummaryLastUsage;
-            delete copied.autoSummaryLastFetchLogKey;
-            delete copied.lastVerifiedSummarizedIndex;
-            delete copied.translationViewCache;
-            copied.translationVisibleNodeIds = [];
-            const previous = state;
-            const previousCacheFlags = [localEmbeddingCacheDirty, localDerivedCacheDirty,
-                localEmbeddingCacheRevision, localDerivedCacheRevision];
-            state = copied;
-            markEmbeddingCacheDirty();
-            markDerivedCacheDirty();
-            try {
-                await saveStateForChat(charId, chatId);
-            }
-            catch (error) {
-                if (state === copied) {
-                    state = previous;
-                    [localEmbeddingCacheDirty, localDerivedCacheDirty,
-                        localEmbeddingCacheRevision, localDerivedCacheRevision] = previousCacheFlags;
+            if (!isCurrent())
+                return;
+            const target = await readActiveInheritanceRoom(chatId);
+            if (!target || !isCurrent())
+                return;
+            const parentId = readInheritanceOwner(target.chat);
+            if (parentId === chatId || (parentId !== "" && !isInheritanceRoomId(parentId)))
+                return;
+            if (fresh && parentId) {
+                if (owner.entries.length)
+                    return;
+                const parentIndex = inheritanceRoomIds.indexOf(parentId);
+                if (parentIndex < 0)
+                    return;
+                const parent = await risuai.getChatFromIndex(target.charIndex, parentIndex);
+                if (parent?.id !== parentId)
+                    return;
+                const source = await risuai.pluginStorage.getItem(getStorageKey(charId, parentId));
+                const verified = validateBackupData(source);
+                if (!verified || (source.ownerCharId !== undefined && source.ownerCharId !== charId) ||
+                    (source.ownerChatId !== undefined && source.ownerChatId !== parentId))
+                    return;
+                const destinationKey = getStorageKey(charId, chatId);
+                if (await risuai.pluginStorage.getItem(destinationKey) != null)
+                    return;
+                const latest = await readActiveInheritanceRoom(chatId);
+                if (!latest || !isCurrent() || readInheritanceOwner(latest.chat) !== parentId || owner.entries.length)
+                    return;
+                const mappedRecords = new Map();
+                const entries = inheritanceEntries(verified.data, latest.chat,
+                    inheritanceBranchId(latest.chat) === parentId, parent, mappedRecords);
+                const copied = createEmptyState();
+                copied.entries = entries;
+                copied.messages = Object.fromEntries(mappedRecords);
+                copied.ownerCharId = charId;
+                copied.ownerChatId = chatId;
+                copied.regexRuleIds = Array.isArray(source.regexRuleIds)
+                    ? source.regexRuleIds.filter(id => typeof id === "string")
+                    : [];
+                copied.summarizerNote = typeof source.summarizerNote === "string" ? source.summarizerNote : "";
+                copied.hashRecoveryEnabled = typeof source.hashRecoveryEnabled === "boolean"
+                    ? source.hashRecoveryEnabled
+                    : Object.values(copied.messages).some(record => isMessageAnchor(record.anchor));
+                if (Number.isFinite(source.hashRecoveryActivatedAt))
+                    copied.hashRecoveryActivatedAt = source.hashRecoveryActivatedAt;
+                const previous = owner;
+                const previousCacheFlags = [localEmbeddingCacheDirty, localDerivedCacheDirty,
+                    localEmbeddingCacheRevision, localDerivedCacheRevision];
+                state = owner = copied;
+                markEmbeddingCacheDirty();
+                markDerivedCacheDirty();
+                try {
+                    await saveStateForChat(charId, chatId);
                 }
-                throw error;
+                catch (error) {
+                    if (state === copied) {
+                        state = previous;
+                        [localEmbeddingCacheDirty, localDerivedCacheDirty,
+                            localEmbeddingCacheRevision, localDerivedCacheRevision] = previousCacheFlags;
+                    }
+                    throw error;
+                }
+                if (!isCurrent())
+                    return;
+                const saved = await risuai.pluginStorage.getItem(destinationKey);
+                if (saved?.ownerCharId !== charId || saved?.ownerChatId !== chatId ||
+                    !validateBackupData(saved) || saved.entries.length !== copied.entries.length)
+                    return;
+                linkRecoveryIdentityConfirmed = true;
+                const messages = await readChatMessagesRaw(chatId);
+                if (!isCurrent())
+                    return;
+                await reconcileMessageLinks(messages);
+                invalidateUiSessionRenderData();
             }
-            if (state !== copied || currentCharId !== charId || currentChatId !== chatId)
-                return false;
-            linkRecoveryIdentityConfirmed = true;
-            await reconcileMessageLinks(await readChatMessagesRaw());
-            inheritanceOffer = null;
-            invalidateUiSessionRenderData();
-            return true;
+            const latest = await readActiveInheritanceRoom(chatId);
+            if (!latest || !isCurrent() || readInheritanceOwner(latest.chat) !== parentId)
+                return;
+            await risuai.parseRisuChat(`{{setvar::${INHERITANCE_OWNER_VARIABLE}::${chatId}}}`, { runVar: true });
+            const stamped = await readActiveInheritanceRoom(chatId);
+            if (!stamped || readInheritanceOwner(stamped.chat) !== chatId)
+                console.warn("[Hypirk] Could not verify the room ownership marker.");
+        }
+        catch (error) {
+            console.warn("[Hypirk] Room ownership synchronization failed:", error);
         }
         finally {
             inheritanceApplying = false;
         }
     }
-    async function discoverInheritedMemory(charId, chatId) {
-        inheritanceOffer = null;
-        const context = inheritanceContext;
-        const owner = state;
-        const key = getStorageKey(charId, chatId);
-        if (!context || context.charId !== charId || context.chatId !== chatId ||
-            !inheritanceEligible(context.chat, owner))
-            return;
-        const branchId = inheritanceBranchId(context.chat);
-        const prefix = `hypirkproto_entries_v2_${charId}_`;
-        try {
-            const keys = branchId ? [getStorageKey(charId, branchId)] : await risuai.pluginStorage.keys();
-            const candidates = [];
-            for (const sourceKey of keys) {
-                if (!sourceKey.startsWith(prefix) || sourceKey === key)
-                    continue;
-                const id = sourceKey.slice(prefix.length);
-                if (!id || !context.names.has(id))
-                    continue;
-                let source;
-                try { source = await risuai.pluginStorage.getItem(sourceKey); }
-                catch (_) { continue; }
-                const verified = validateBackupData(source);
-                if (!verified || (source.ownerCharId && source.ownerCharId !== charId) ||
-                    (source.ownerChatId && source.ownerChatId !== id))
-                    continue;
-                const entries = inheritanceEntries(source, context.chat, Boolean(branchId));
-                if (!entries.length)
-                    continue;
-                const value = JSON.parse(JSON.stringify(source));
-                value.entries = JSON.parse(JSON.stringify(entries));
-                candidates.push({ id, name: context.names.get(id) || `채팅 ${id.slice(-12)}`, value });
-            }
-            if (state !== owner || currentCharId !== charId || currentChatId !== chatId || owner.entries.length)
-                return;
-            if (candidates.length === 1)
-                await applyInheritedMemory(candidates[0], charId, chatId);
-            else if (candidates.length > 1)
-                inheritanceOffer = { key, candidates };
-        }
-        catch (error) {
-            console.warn("[Hypirk] Memory inheritance lookup failed:", error);
-        }
-    }
-    function renderInheritanceOffer() {
-        const offer = inheritanceOffer;
-        if (!offer || offer.key !== getStorageKey(currentCharId, currentChatId) || state.entries.length !== 0)
-            return "";
-        return `<div class="hp-edit-overlay" id="hp-inheritance-modal"><div class="hp-edit-box" role="dialog" aria-modal="true" aria-labelledby="hp-inherit-title" tabindex="-1" style="max-width:480px;">
-          <h3 id="hp-inherit-title">불러올 기억 선택</h3><p>현재 채팅에 연결된 기억을 선택하세요.</p>
-          <div style="max-height:45vh;overflow:auto;">${offer.candidates.map((candidate, index) => {
-            const preview = candidate.value.entries.find((entry) => entry.memory)?.memory?.content ?? "";
-            return `<button class="hp-btn primary" type="button" data-inherit-source="${index}" style="display:block;width:100%;margin:8px 0;text-align:left;">${escapeHtml(candidate.name)} · 엔트리 ${candidate.value.entries.length}개${preview ? `<span style="display:block;font-size:12px;opacity:.8;">${escapeHtml(preview.slice(0, 90))}</span>` : ""}</button>`;
-          }).join("")}</div>
-          <button class="hp-btn secondary" type="button" id="hp-inherit-decline">가져오지 않기</button></div></div>`;
-    }
     async function loadStateForChat(charId, chatId) {
         await flushInlineCardChanges();
         const key = getStorageKey(charId, chatId);
         stateLoadFailed = false;
+        freshChatState = false;
         localEmbeddingCacheDirty = false;
         localDerivedCacheDirty = false;
         let ownerIdentityMatched = true;
         try {
             await ensureCompactRetrievalLedgerLoaded();
-            let saved = await risuai.pluginStorage.getItem(key);
+            const saved = await risuai.pluginStorage.getItem(key);
+            freshChatState = saved == null;
             let migrated = false;
-            if (saved) {
+            if (!freshChatState) {
                 const parsed = validateBackupData(saved);
                 if (parsed) {
                     const next = createEmptyState();
@@ -3248,8 +3280,8 @@ Return JSON only in this exact shape:
             linkRecoveryIdentityConfirmed = true;
             currentLinkHealthStatus = "no-links";
         }
-        if (!stateLoadFailed)
-            await discoverInheritedMemory(charId, chatId);
+        if (!stateLoadFailed && ownerIdentityMatched)
+            await syncInheritanceOwner(charId, chatId, freshChatState);
     }
     let chatStateSaveQueue = Promise.resolve();
     function saveStateForChat(charId, chatId) {
@@ -3287,6 +3319,8 @@ Return JSON only in this exact shape:
                 ? createPersistableStateWithoutEmbeddingCache()
                 : state;
             await risuai.pluginStorage.setItem(key, persistableState);
+            if (state === savingState)
+                freshChatState = false;
         }
         catch (e) {
             console.log("[Hypirk] Failed to save chat state:", e);
@@ -3887,12 +3921,28 @@ Return JSON only in this exact shape:
         }
     }
     /** Table-less current JSON uses current chat indices, resolved explicitly on import. */
-    async function restoreFromBackup(backup) {
+    async function restoreFromBackup(backup, owner = getChatOperationOwner()) {
+        return withChatOperation(() => restoreFromBackupInContext(backup, owner));
+    }
+    function requireCurrentRestoreOwner(owner) {
+        if (!owner.charId || !owner.chatId || !isCurrentOperation(owner))
+            throw new Error("백업을 불러올 채팅이 변경되었습니다.");
+    }
+    async function restoreFromBackupInContext(backup, owner) {
+        requireCurrentRestoreOwner(owner);
         await flushInlineCardChanges();
+        requireCurrentRestoreOwner(owner);
         const verified = validateBackupData(backup.data);
         if (!verified)
             throw new Error("형식이 올바르지 않습니다.");
-        const raw = await readChatMessagesRaw();
+        const [charIndex, chatIndex] = await Promise.all([
+            risuai.getCurrentCharacterIndex(),
+            risuai.getCurrentChatIndex(),
+        ]);
+        if (charIndex !== currentCharIndex || chatIndex !== currentChatIndex)
+            throw new Error("백업을 불러올 채팅이 변경되었습니다.");
+        requireCurrentRestoreOwner(owner);
+        const raw = await readChatMessagesRaw(owner.chatId);
         const nextEntries = verified.data.entries;
         const nextMessages = verified.data.messages ?? {};
         if (!verified.data.messages) {
@@ -3904,11 +3954,12 @@ Return JSON only in this exact shape:
                 nextMessages[String(slot)] = { chatId: message.chatId, index: slot, anchor: null };
             }
         }
+        requireCurrentRestoreOwner(owner);
         state.entries = nextEntries;
         state.messages = nextMessages;
         stateLoadFailed = false;
-        state.ownerCharId = currentCharId;
-        state.ownerChatId = currentChatId;
+        state.ownerCharId = owner.charId;
+        state.ownerChatId = owner.chatId;
         state.hashRecoveryEnabled = typeof verified.data.hashRecoveryEnabled === "boolean"
             ? verified.data.hashRecoveryEnabled
             : Object.values(nextMessages).some(record => record.anchor !== null);
@@ -3923,7 +3974,8 @@ Return JSON only in this exact shape:
         markEmbeddingCacheDirty();
         markDerivedCacheDirty();
         await reconcileMessageLinks(raw);
-        await saveState();
+        requireCurrentRestoreOwner(owner);
+        await saveStateForChat(owner.charId, owner.chatId);
         return "hypirk";
     }
     function countQueryParagraphs(text) {
@@ -4267,8 +4319,8 @@ Return JSON only in this exact shape:
                     appendMemoryEntry(result.memory, result.linkedMessages);
             }
             markEmbeddingCacheDirty();
-            await saveState();
             invalidateUiSessionRenderData();
+            await saveState();
             return true;
         }
         catch (error) {
@@ -4284,8 +4336,7 @@ Return JSON only in this exact shape:
     }
     async function runSummarizationInContext(owner, count, trigger = "ui-manual") {
         const take = count ?? chunkSize;
-        if (isSummarizing || inheritanceApplying ||
-            (inheritanceOffer?.key === getStorageKey(currentCharId, currentChatId) && state.entries.length === 0)) {
+        if (isSummarizing || inheritanceApplying) {
             return false;
         }
         if (isLinkProcessingBlocked()) {
@@ -6165,22 +6216,21 @@ Return JSON only in this exact shape:
     let showSummarizeDialog = false;
     let showCreateNodeDialog = false;
     let uiSessionRenderData = null;
-    let uiSessionRenderDataInFlight = null;
     let uiRenderGeneration = 0;
     function getUiContextKey() {
         return `${currentCharId}\u0000${currentChatId}\u0000${currentCharIndex}\u0000${currentChatIndex}`;
     }
     function invalidateUiSessionRenderData() {
         uiSessionRenderData = null;
-        uiSessionRenderDataInFlight = null;
     }
-    async function getUiSessionRenderData() {
+    function getUiSessionRenderData() {
         const contextKey = getUiContextKey();
-        if (uiSessionRenderData?.contextKey === contextKey)
-            return uiSessionRenderData;
-        if (uiSessionRenderDataInFlight)
-            return uiSessionRenderDataInFlight;
-        const request = Promise.all([
+        if (uiSessionRenderData?.contextKey === contextKey && uiSessionRenderData.ownerState === state)
+            return uiSessionRenderData.promise;
+        const request = { contextKey, ownerState: state };
+        uiSessionRenderData = request;
+        const isCurrentRequest = () => uiSessionRenderData === request && state === request.ownerState && getUiContextKey() === contextKey;
+        request.promise = Promise.all([
             getPendingMessages(),
             (async () => {
                 if (currentCharIndex < 0 || currentChatIndex < 0) {
@@ -6202,22 +6252,17 @@ Return JSON only in this exact shape:
                     chatName: chat?.name?.toString() ?? `Chat#${currentChatIndex}`,
                 };
             })(),
-        ]).then(([pendingMessages, names]) => ({
-            contextKey,
-            pendingMessages,
-            ...names,
-        }));
-        uiSessionRenderDataInFlight = request;
-        try {
-            const result = await request;
-            if (getUiContextKey() === contextKey)
-                uiSessionRenderData = result;
-            return result;
-        }
-        finally {
-            if (uiSessionRenderDataInFlight === request)
-                uiSessionRenderDataInFlight = null;
-        }
+        ]).then(([pendingMessages, names]) => {
+            if (!isCurrentRequest())
+                return getUiSessionRenderData();
+            return { pendingMessages, ...names };
+        }, error => {
+            if (!isCurrentRequest())
+                return getUiSessionRenderData();
+            invalidateUiSessionRenderData();
+            throw error;
+        });
+        return request.promise;
     }
     // Settings edits belong to the current GUI session, not the retrieval runtime.
     // Deliberately no unload/pagehide handler: refresh discards uncommitted edits.
@@ -6459,7 +6504,6 @@ Return JSON only in this exact shape:
     }
     function renderUIWithPendingCached(pendingMessages, charName, chatName, restoreScrollTop) {
         settingsHelpSequence = 0;
-        const inheritanceModal = renderInheritanceOffer();
         currentUiTimelineDetection = detectCurrentTimelineDate();
         ensureMaterialSymbolsFont();
         ensureReadingFonts();
@@ -6956,7 +7000,7 @@ Return JSON only in this exact shape:
           .hp-regex-actions .hp-btn { flex:1 1 0; }
         }
       </style>
-      <div class="hp-wrap"${inheritanceModal ? " inert" : ""}>
+      <div class="hp-wrap">
         <div class="hp-tabs" data-version-label="${DISTRIBUTION_VERSION_LABEL}">
           <div class="hp-main-nav" id="hp-main-nav">
             <button class="hp-main-nav-button${activeTab === "settings" ? " active" : ""}" id="hp-nav-settings" type="button" aria-pressed="${activeTab === "settings"}">설정</button>
@@ -6980,7 +7024,6 @@ Return JSON only in this exact shape:
       <div class="hp-inline-save-status" id="hp-inline-save-status" hidden>저장 중…</div>
       ${showSummarizeDialog ? renderSummarizeDialog(pendingMessages) : ""}
       ${showCreateNodeDialog ? renderCreateNodeOverlay() : ""}
-      ${inheritanceModal}
     `;
         attachSettingsHelpEvents();
         attachUIEvents(pendingMessages);
@@ -7534,6 +7577,7 @@ Return JSON only in this exact shape:
             if (merged)
                 state.entries.splice(insertionIndex, 0, merged);
             selectedMemoryEntries.clear();
+            invalidateUiSessionRenderData();
             await saveState();
             await renderUI(true);
         }
@@ -7984,26 +8028,73 @@ ${renderRegexPanel()}
         if (!normalized)
             return [];
         const result = new Set();
-        const parts = normalized.replace(/#/g, "").split(/[\s,;]+/).filter(Boolean);
+        const parts = normalized.split(/[\s,;]+/).filter(Boolean);
         for (const part of parts) {
-            const range = part.match(/^(\d+)\s*-\s*(\d+)$/);
-            if (range) {
-                const start = Number(range[1]);
-                const end = Number(range[2]);
-                if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start || end - start > 10000)
-                    return null;
-                for (let index = start; index <= end; index += 1)
-                    result.add(index);
-                continue;
-            }
-            if (!/^\d+$/.test(part))
+            const match = part.match(/^#?(-?\d+)(?:-#?(-?\d+))?$/);
+            if (!match)
                 return null;
-            const index = Number(part);
-            if (!Number.isSafeInteger(index))
+            const start = Number(match[1]);
+            const end = match[2] === undefined ? start : Number(match[2]);
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < -1 || end < start || end - start > 10000)
                 return null;
-            result.add(index);
+            for (let index = start; index <= end; index += 1)
+                result.add(index);
         }
         return [...result].sort((a, b) => a - b);
+    }
+    async function createManualMemoryInContext(owner, { time, content, sourceIndexes }, entry = null) {
+        const existingLinks = entry?.linkedMessages;
+        const canCreate = () => {
+            if (!isCurrentOperation(owner) ||
+                (entry && (!state.entries.includes(entry) || entry.memory !== null || entry.linkedMessages !== existingLinks)))
+                return false;
+            if (stateLoadFailed)
+                throw new Error("정상 백업을 불러온 후 기억을 작성해주세요.");
+            if (!linkRecoveryIdentityConfirmed)
+                throw new Error("저장된 기억의 소유 채팅이 현재 채팅과 다릅니다. 현재 채팅의 백업을 확인해주세요.");
+            return true;
+        };
+        if (!canCreate())
+            return false;
+
+        // Filling an empty entry uses its existing message IDs. A new selection
+        // uses live positions, which have no relation to the stable slot numbers.
+        const useExistingLinks = entry !== null && sourceIndexes === undefined;
+        const sources = useExistingLinks
+            ? existingLinks.map(slot => state.messages[String(slot)]?.chatId)
+            : parseLinkedMessageIndexes(sourceIndexes);
+        if (!sources)
+            throw new Error("연결 메시지 인덱스를 확인해주세요. 예: 5, 8-11, #14");
+        if (!sources.length)
+            throw new Error("연결할 메시지를 선택해주세요.");
+
+        let available = await readChatMessagesRaw(owner.chatId);
+        if (sources.includes(useExistingLinks ? FIRST_MESSAGE_CHAT_ID : -1)) {
+            const first = await fetchFirstMessage();
+            if (first)
+                available = [{ ...first, chatId: FIRST_MESSAGE_CHAT_ID, index: -1 }, ...available];
+        }
+        if (!canCreate())
+            return false;
+        const bySource = new Map(available.map(message => [useExistingLinks ? message.chatId : message.index, message]));
+        const selected = sources.map(source => bySource.get(source));
+        if (selected.some(message => !message))
+            throw new Error("현재 채팅에서 연결할 메시지를 모두 찾을 수 없습니다.");
+
+        const linkedMessages = await registerMessages(selected, canCreate);
+        if (!canCreate())
+            return false;
+        const memory = { id: nextNodeId(), time, content, createdAt: Date.now() };
+        if (entry) {
+            entry.linkedMessages = linkedMessages;
+            entry.memory = memory;
+        }
+        else {
+            appendMemoryEntry(memory, linkedMessages);
+        }
+        invalidateUiSessionRenderData();
+        await saveState();
+        return true;
     }
     // ── Create Node Overlay ──────────────────────────────────────────────────
     function renderCreateNodeOverlay() {
@@ -8022,8 +8113,8 @@ ${renderRegexPanel()}
           </div>
           ${renderNodeContentEditor("create", "")}
           <label class="hp-field hp-node-create-links">
-            <span class="hp-field-label">연결 메시지 인덱스 <span class="hp-field-hint">(선택)</span></span>
-            <input class="hp-input" id="hp-create-linked-messages" placeholder="예: 5, 8-11, #14" inputmode="numeric">
+            <span class="hp-field-label">연결 메시지 인덱스 <span class="hp-field-hint">(필수)</span></span>
+            <input class="hp-input" id="hp-create-linked-messages" placeholder="예: 5, 8-11, #14" inputmode="numeric" required>
           </label>
           <div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;flex:0 0 auto;">
             <button class="hp-btn secondary" id="hp-create-cancel">취소</button>
@@ -8307,6 +8398,7 @@ ${renderRegexPanel()}
             alert("요약 완료 후 엔트리를 편집해주세요.");
             return;
         }
+        const editorState = state;
         const raw = await readChatMessagesRaw();
         const first = await fetchFirstMessage();
         const available = first ? [{ ...first, chatId: FIRST_MESSAGE_CHAT_ID, index: -1 }, ...raw] : raw;
@@ -8320,8 +8412,10 @@ ${renderRegexPanel()}
         const selection = overlay.querySelector("[data-selection]");
         selection.innerHTML = available.map(message => `<label style="display:block"><input type="checkbox" value="${message.index}"> #${message.index} ${escapeHtml(message.role)} ${escapeHtml(message.content.slice(0, 100))}</label>`).join("");
         const list = overlay.querySelector("[data-entries]");
+        let renderedEntries;
         const render = () => {
-            list.innerHTML = state.entries.map((entry, position) => `<section class="hp-card" data-position="${position}">
+            renderedEntries = [...state.entries];
+            list.innerHTML = renderedEntries.map((entry, position) => `<section class="hp-card" data-position="${position}">
         <strong>${entry.memory ? `기억 #${memoryDisplayNumber(entry.memory)}` : "빈 엔트리"}</strong>
         <details data-message-list><summary>연결 메시지 ${escapeHtml(formatEntryMessageRange(entry))} (${entry.linkedMessages.length})</summary>
         ${entry.linkedMessages.map(slot => {
@@ -8378,8 +8472,8 @@ ${renderRegexPanel()}
                     return;
                 }
                 cancel();
-                await saveState();
                 invalidateUiSessionRenderData();
+                await saveState();
                 render();
             })().catch(error => { cancel(); alert(String(error)); });
         });
@@ -8404,6 +8498,18 @@ ${renderRegexPanel()}
                 }
                 else {
                     const row = target.closest("[data-position]");
+                    if (target.hasAttribute("data-write")) {
+                        const entry = row && renderedEntries[Number(row.dataset.position)];
+                        if (!entry)
+                            return;
+                        const created = await withChatOperation(owner => owner.state === editorState &&
+                            createManualMemoryInContext(owner, { time: "", content: "" }, entry));
+                        if (created) {
+                            overlay.remove();
+                            await renderUI(true);
+                        }
+                        return;
+                    }
                     const entry = row ? state.entries[Number(row.dataset.position)] : undefined;
                     if (!entry || !row)
                         return;
@@ -8417,13 +8523,6 @@ ${renderRegexPanel()}
                     }
                     else if (target.hasAttribute("data-duplicate"))
                         appendMemoryEntry(null, entry.linkedMessages);
-                    else if (target.hasAttribute("data-write")) {
-                        entry.memory = { id: nextNodeId(), time: "", content: "", createdAt: Date.now() };
-                        await saveState();
-                        overlay.remove();
-                        await renderUI(true);
-                        return;
-                    }
                     else if (target.hasAttribute("data-links")) {
                         const text = row.querySelector("[data-range]").value.trim();
                         const indices = new Set();
@@ -8445,8 +8544,8 @@ ${renderRegexPanel()}
                     else
                         return;
                 }
-                await saveState();
                 invalidateUiSessionRenderData();
+                await saveState();
                 render();
             })().catch(error => alert(String(error)));
         });
@@ -9357,20 +9456,6 @@ ${renderRegexPanel()}
                 }
             };
         }
-        document.querySelectorAll("[data-inherit-source]").forEach((button) => {
-            button.addEventListener("click", safeAsync(async () => {
-                const offer = inheritanceOffer;
-                if (!offer || offer.key !== getStorageKey(currentCharId, currentChatId))
-                    return;
-                const candidate = offer.candidates[Number(button.dataset.inheritSource)];
-                if (candidate && await withChatOperation(() => applyInheritedMemory(candidate, currentCharId, currentChatId)))
-                    await renderUI();
-            }, "inherit-memory"));
-        });
-        document.getElementById("hp-inherit-decline")?.addEventListener("click", () => {
-            inheritanceOffer = null;
-            renderUI();
-        });
         document.querySelectorAll("[data-copy-text]").forEach((element) => {
             element.addEventListener("click", async () => {
                 const value = element.dataset.copyText ?? "";
@@ -9669,12 +9754,17 @@ ${renderRegexPanel()}
         // Force summarize (both buttons) — opens dialog with warning
         document.querySelectorAll("#hp-force-summarize").forEach((btn) => {
             btn.addEventListener("click", safeAsync(async () => {
-                if (pendingMessages.length === 0) {
+                const ownerState = state;
+                const contextKey = getUiContextKey();
+                const { pendingMessages: currentPending } = await getUiSessionRenderData();
+                if (state !== ownerState || getUiContextKey() !== contextKey)
+                    return;
+                if (currentPending.length === 0) {
                     alert("No pending messages to summarize.");
                     return;
                 }
                 const ok = await showConfirmDialog(" 수동 요약을 실행하는 동안 <b>다른 채팅방에 들어가지 마세요.</b> 데이터가 섞일 수 있습니다.<br><br>계속하시겠습니까?");
-                if (!ok)
+                if (!ok || state !== ownerState || getUiContextKey() !== contextKey)
                     return;
                 showSummarizeDialog = true;
                 renderUI();
@@ -9718,14 +9808,19 @@ ${renderRegexPanel()}
         const backupRestoreBtn = document.getElementById("hp-backup-restore");
         const restoreFileInput = document.getElementById("hp-restore-file");
         if (backupRestoreBtn && restoreFileInput) {
-            backupRestoreBtn.addEventListener("click", () => {
+            const restoreOwner = getChatOperationOwner();
+            backupRestoreBtn.addEventListener("click", safeAsync(() => {
+                if (chatContextSwitch)
+                    throw new Error("백업을 불러올 채팅이 변경되었습니다.");
+                requireCurrentRestoreOwner(restoreOwner);
                 restoreFileInput.click();
-            });
+            }, "open-backup-restore"));
             restoreFileInput.addEventListener("change", safeAsync(async () => {
                 const file = restoreFileInput.files?.[0];
                 if (!file)
                     return;
                 try {
+                    requireCurrentRestoreOwner(restoreOwner);
                     const json = await file.text();
                     const backup = parseBackupFile(json);
                     if (!backup) {
@@ -9734,9 +9829,10 @@ ${renderRegexPanel()}
                     }
                     const memoryCount = backup.data.entries.filter(entry => entry.memory !== null).length;
                     const entryCount = backup.data.entries.length;
+                    requireCurrentRestoreOwner(restoreOwner);
                     if (!await showConfirmDialog(`기억 ${memoryCount}개 / 엔트리 ${entryCount}개를 불러올까요?\n현재 엔트리를 덮어씁니다.`))
                         return;
-                    await restoreFromBackup(backup);
+                    await restoreFromBackup(backup, restoreOwner);
                     nodeListPage = 0;
                     alert(`Hypirk 백업을 불러왔습니다. 기억 ${memoryCount}개 / 엔트리 ${entryCount}개`);
                     invalidateUiSessionRenderData();
@@ -10091,29 +10187,27 @@ ${renderRegexPanel()}
         // Create node overlay: save
         const createSaveBtn = document.getElementById("hp-create-save");
         if (createSaveBtn) {
+            const editorState = state;
             createSaveBtn.addEventListener("click", safeAsync(async () => {
                 const time = normalizeTimeString(document.getElementById("hp-create-time").value);
                 const content = document.getElementById("hp-create-content").value.trim();
-                const linkedMessagesValue = document.getElementById("hp-create-linked-messages").value;
-                const linkedMessages = parseLinkedMessageIndexes(linkedMessagesValue);
+                const sourceIndexes = document.getElementById("hp-create-linked-messages").value;
                 if (!time || !content) {
                     alert("시간과 내용은 필수 입력 항목입니다.");
                     return;
                 }
-                if (linkedMessages === null) {
-                    alert("연결 메시지 인덱스를 확인해주세요. 예: 5, 8-11, #14");
-                    return;
+                createSaveBtn.disabled = true;
+                try {
+                    const created = await withChatOperation(owner => owner.state === editorState &&
+                        createManualMemoryInContext(owner, { time, content, sourceIndexes }));
+                    if (created) {
+                        showCreateNodeDialog = false;
+                        await renderUI();
+                    }
                 }
-                const node = {
-                    id: nextNodeId(),
-                    time,
-                    content,
-                    createdAt: Date.now(),
-                };
-                appendMemoryEntry(node, linkedMessages);
-                await saveState();
-                showCreateNodeDialog = false;
-                renderUI();
+                finally {
+                    createSaveBtn.disabled = false;
+                }
             }, "create-save"));
         }
         bindToolbarMenus();
